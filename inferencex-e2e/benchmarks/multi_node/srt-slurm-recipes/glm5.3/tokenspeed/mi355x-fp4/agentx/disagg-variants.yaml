@@ -1,0 +1,204 @@
+schema: 2
+
+base:
+  name: glm5.3-fp4-mi355x-tokenspeed-agentic-mtp-disagg
+  identity:
+    model:
+      revision: ff022d187ae21f34bee12b44a14f9155fcd1bba6
+    container: {}
+    frameworks:
+      tokenspeed: 0.1.1.post20261218
+      tokenspeed-kernel: 0.1.5.post20261218
+      tokenspeed-kernel-amd: 0.1.4.post20261218
+      tokenspeed-scheduler: 0.1.58
+      tokenspeed-engine: 0.1.1.post20261218
+  slurm:
+    time_limit: '08:00:00'
+  sbatch_directives:
+    mem: '0'
+  srun_options:
+    container-remap-root: ''
+    container-writable: ''
+    mem: '0'
+  container_mounts:
+    /dev/infiniband: /dev/infiniband
+  extra_mount:
+    # The image has no Ionic verbs provider; libibverbs loads the host's only through its driver entry.
+    - /usr/lib/x86_64-linux-gnu/libibverbs/libionic-rdmav34.so:/usr/lib/x86_64-linux-gnu/libibverbs/libionic-rdmav34.so:ro
+    - /etc/libibverbs.d/ionic.driver:/etc/libibverbs.d/ionic.driver:ro
+  resources:
+    gpu_type: mi355x
+    gpus_per_node: 8
+  observability:
+    enabled: false
+    tachometer:
+      enabled: false
+  # Weight loading, graph capture and the first kernel compilations of both servers.
+  health_check:
+    max_attempts: 720
+    interval_seconds: 10
+  frontend:
+    type: smg
+    enable_multiple_frontends: false
+    placement:
+      node: head
+    args:
+      # SMG takes Symphony format names. plain passes the engine's text through unparsed, as the
+      # engine runs the passthrough reasoning parser.
+      reasoning-parser: plain
+      tool-call-parser: plain
+      prefill-policy: cache_aware
+      decode-policy: cache_aware
+      # A session leaves the rank that holds its prefix only when that rank's load passes the mean
+      # by 1.25x and by a margin of up to 8 requests, at least one per 32768 held prefix tokens.
+      balance-abs-threshold: 8
+      balance-rel-threshold: 1.25
+      balance-prefix-margin-tokens: 32768
+      # Discounts a rank's prefix overlap by its waiting prefill backlog.
+      overlap-decay: 1.0
+      disable-circuit-breaker: true
+      disable-retries: true
+      tokenizer-cache-enable-l0: true
+      tokenizer-cache-enable-l1: true
+      # A TokenSpeed prefill answers only once the decode holds the KV, so a long prompt is silent
+      # past the gateway's stall bound; 0 turns the bound off.
+      worker-wedge-secs: 0
+      # The gateway's decode admission sheds requests with 503 that the decode engine would queue.
+      disable-pd-admission: true
+      max-concurrent-requests: 1024
+      queue-size: 2048
+      queue-timeout-secs: 3600
+      request-timeout-secs: 21600
+      log-level: warn
+  engine: tokenspeed
+  setup_script: tokenspeed-nightly-rocm.sh
+  environment:
+    TOKENSPEED_WHEEL_URL: https://github.com/lightseekorg/whl/releases/download/tokenspeed-nightly-v0.1.1.post20261218/tokenspeed-0.1.1.post20261218-py3-none-any.whl#sha256=f02dadd08d2c5df0a1c4acc123bb8316d19f021df336482e3c2181d414dc606b
+    TOKENSPEED_KERNEL_WHEEL_URL: https://github.com/lightseekorg/whl/releases/download/tokenspeed-kernel-nightly-v0.1.5.post20261218-rocm72/tokenspeed_kernel-0.1.5.post20261218-cp312-cp312-manylinux_2_28_x86_64.whl#sha256=7e131d4b9cd997b61331c1d907acc64499a8491a4ccf2d407baae33f4e8f4593
+    TOKENSPEED_KERNEL_AMD_WHEEL_URL: https://github.com/lightseekorg/whl/releases/download/tokenspeed-kernel-amd-nightly-v0.1.4.post20261218/tokenspeed_kernel_amd-0.1.4.post20261218-py3-none-any.whl#sha256=b17a6c4a16fccbddca99fb93c6320b48e1ab96448a46d9e715f8f5271ea9ae46
+    TOKENSPEED_ENGINE_WHEEL_URL: https://github.com/lightseekorg/whl/releases/download/tokenspeed-engine-v0.1.1.post20261218/tokenspeed_engine-0.1.1.post20261218-cp312-abi3-manylinux_2_28_x86_64.whl#sha256=86da476d22da101e0091a3697c138b48c2da897c25ba9bcf42fd5ecf7de8c7ae
+    TOKENSPEED_SCHEDULER_VERSION: 0.1.58
+  roles:
+    prefill:
+      nodes: 1
+      env: &worker_env
+        GPU_MAX_HW_QUEUES: '2'
+        PYTHONNOUSERSITE: '1'
+        HF_HOME: /hf_hub_cache
+        HF_HUB_CACHE: /hf_hub_cache/hub
+        HUGGINGFACE_HUB_CACHE: /hf_hub_cache/hub
+        # hipHostMalloc takes the pinned Host L2 from the amdgpu GTT pool instead of registering
+        # pageable memory page by page.
+        HSA_USERPTR_FOR_PAGED_MEM: '0'
+        # The MI355X nodes report MEC firmware 38, below the 177 that fixes the
+        # RCCL memory reclaim issue.
+        HSA_NO_SCRATCH_RECLAIM: '1'
+        NCCL_SOCKET_IFNAME: '@fabric.socket-ifname'
+        GLOO_SOCKET_IFNAME: '@fabric.socket-ifname'
+        # KV between the two servers on this node goes over RDMA loopback: Mooncake's HIP IPC path
+        # is about 10x slower for TokenSpeed's page-by-page writes.
+        MC_DISABLE_HIP: '1'
+        # Rail-isolated fabric: every rank registers on all NICs and writes to the peer NIC of
+        # its own NIC's name.
+        MC_ENABLE_DEST_DEVICE_AFFINITY: '1'
+        MC_GID_INDEX: '@fabric.rdma-gid-index'
+        MC_TE_METRIC: '1'
+        # The decode's wait for the prefill notice covers the prefill rank's queue and computation,
+        # which long AgentX prompts stretch past the 120 s and 300 s defaults.
+        TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT: '1800'
+        TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT: '1800'
+      args:
+        <<: &worker_args
+          served-model-name: amd/GLM-5.3-Quark-MXFP4-AttnFP8
+          revision: ff022d187ae21f34bee12b44a14f9155fcd1bba6
+          trust-remote-code: true
+          ep-size: 1
+          pipeline-parallel-size: 1
+          kv-cache-dtype: fp8
+          max-model-len: 1048576
+          chunked-prefill-size: 8192
+          max-prefill-tokens: 8192
+          # At 0.93 a GEM-backed KV arena beside the 384 GB pinned Host L2 per prefill rank slowed
+          # startup and stalled prefill at concurrency 96.
+          gpu-memory-utilization: 0.65
+          enable-prefix-caching: true
+          reasoning-parser: passthrough
+          speculative-algorithm: MTP
+          # The checkpoint's own NextN layer drafts, loaded as it ships.
+          draft-model-path-use-base: true
+          speculative-num-steps: 3
+          speculative-num-draft-tokens: 4
+          speculative-eagle-topk: 1
+          # Real verification on ROCm, which has no FlashInfer sampler. The connector selects
+          # greedy sampling and the golden acceptance length for synthetic throughput.
+          sampling-backend: triton
+          comm-fusion-max-num-tokens: 256
+          disaggregation-transfer-backend: mooncake
+          disaggregation-ib-device: '@fabric.rdma-devices'
+          # Each request's KV goes to the decode once its prompt is computed.
+          disaggregation-layerwise-interval: 0
+          enable-metrics: true
+          metrics-host: 0.0.0.0
+        # Host L2 per prefill rank, which TokenSpeed reads as decimal GB.
+        kvstore-size: 384
+        max-num-seqs: 64
+        # Prefill chunks up to 2048 tokens replay captured graphs instead of launching
+        # kernel by kernel.
+        prefill-graph-max-tokens: 2048
+    decode:
+      nodes: colocate
+      env: *worker_env
+      args:
+        <<: *worker_args
+        disable-kvstore: true
+        disable-prefill-graph: true
+  benchmark:
+    placement:
+      node: head
+    env:
+      # Warmup can leave bytes unacknowledged past AIPerf's 30 s default.
+      AIPERF_HTTP_TCP_USER_TIMEOUT: '900000'
+      AIPERF_REQUIRED_SERVER_METRIC_PREFIX: 'tokenspeed:'
+      # Host L2 on the 4 prefill ranks at kvstore-size 384, which TokenSpeed reads as decimal GB.
+      KV_OFFLOAD_DRAM_SIZE: '1536GB'
+
+# Four attention-DP ranks on each server with TP4 MoE and dense layers: a request's attention and
+# KV stay on one GPU.
+override_1p1d_dp4_c56:
+  roles:
+    prefill:
+      args:
+        <<: &dp4_args
+          attn-tp-size: 1
+          data-parallel-size: 4
+          world-size: 4
+          moe-tp-size: 4
+          dense-tp-size: 4
+          # The INT8 payload rides the fused all-reduce + RMSNorm, which attention TP 1 does
+          # not run.
+          allreduce-quantization: none
+        # A prompt prefills without waiting for its decode KV allocation, which the decode makes
+        # once the prompt's pages are computed.
+        disaggregation-decode-allocation-policy: deferred
+    decode:
+      args:
+        <<: *dp4_args
+        # 16 running requests per rank, with as many extra slots for requests whose KV is
+        # still arriving.
+        max-num-seqs: 64
+        max-cudagraph-capture-size: 16
+        cudagraph-capture-sizes: [1, 2, 4, 8, 12, 16]
+
+override_1p1d_dp4_c72:
+  roles:
+    prefill:
+      args:
+        <<: *dp4_args
+        disaggregation-decode-allocation-policy: deferred
+    decode:
+      args:
+        <<: *dp4_args
+        # 24 running requests per rank.
+        max-num-seqs: 96
+        max-cudagraph-capture-size: 24
+        cudagraph-capture-sizes: [1, 2, 4, 8, 12, 16, 20, 24]
